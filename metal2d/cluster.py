@@ -299,7 +299,7 @@ def _template(mol, cluster, sep=D_MM):
 
 def _piece_coords(piece, depth):
     """2D coordinates for one ligand fragment, at the library's bond length."""
-    if depth < 4 and core.find_metal(piece) is not None:
+    if depth < 4 and core._metal_centres(piece, include_germanium=False):
         try:
             sub = core.depict(piece, _depth=depth + 1)
             c = sub.GetConformer()
@@ -855,7 +855,7 @@ def haptic_centroid_penalty(mol):
     return penalty
 
 
-def symmetrize_equivalent_metal_halves(mol, pair):
+def symmetrize_equivalent_metal_halves(mol, pair, *, equalize_bridge=False):
     """Copy the cleaner terminal half across a symmetric rigid M2 bridge.
 
     Recursive construction is rooted at one metal.  For two graph-equivalent
@@ -863,14 +863,15 @@ def symmetrize_equivalent_metal_halves(mol, pair):
     other one onto its metal.  The shared ligand is already a rigid scaffold;
     retain it unchanged and copy one complete terminal half (metal, eta ligand,
     halide, substituents) through the scaffold centre using a graph
-    automorphism that exchanges the metals.
+    automorphism that exchanges the metals. With equalize_bridge, translate
+    the two halves along their attachment bonds without rotating either half.
     """
     out = Chem.Mol(mol)
     if out.GetNumConformers() == 0:
         return out
     m0, m1 = pair
     mappings = [a for a in out.GetSubstructMatches(
-        out, uniquify=False, maxMatches=256)
+        out, uniquify=False, maxMatches=256, useChirality=equalize_bridge)
         if a[m0] == m1 and a[m1] == m0]
     if not mappings:
         return out
@@ -909,6 +910,37 @@ def symmetrize_equivalent_metal_halves(mol, pair):
             c.SetAtomPosition(i, Point3D(float(x), float(y), 0.0))
         c.Set3D(False)
         return cand
+
+    if equalize_bridge:
+        anchors = [[a for a in donors if out.GetBondBetweenAtoms(m, a) is not None]
+                   for m in pair]
+        if any(len(sites) != 1 for sites in anchors):
+            return out
+        a0, a1 = (sites[0] for sites in anchors)
+        if a0 == a1 or not any(mapping[a0] == a1 for mapping in mappings):
+            return out
+        vectors = base[list(pair)] - base[[a0, a1]]
+        radii = np.linalg.norm(vectors, axis=1)
+        if radii.min() < 1e-8 or np.ptp(radii) < 0.05 * ML:
+            return out
+
+        from .metrics import score
+
+        # The two attachment bonds are the only lengths affected.
+        quality_keys = ("crossings", "overlaps", "tight", "on_metal")
+        drawing = core._drawing_mol(out)
+        baseline = [score(drawing, metal_idx=m) for m in pair]
+        for radius in (radii.min(), radii.mean(), radii.max()):
+            xy = base.copy()
+            for m, vec, old in zip(pair, vectors, radii):
+                xy[sorted(halves[m])] += vec * (radius / old - 1.0)
+            candidate = with_xy(xy)
+            drawing = core._drawing_mol(candidate)
+            quality = [score(drawing, metal_idx=m) for m in pair]
+            if all(new[k] <= old[k] for new, old in zip(quality, baseline)
+                   for k in quality_keys):
+                return candidate
+        return out
 
     candidates = [out]
     for amap in mappings:
@@ -1057,14 +1089,14 @@ def _tangle_xy(xy, bonds, strain=True, pairs=None):
     return n + clashes + strain_cost
 
 
-def _coordinate_scorer(mol):
+def _coordinate_scorer(mol, *, drawing=None):
     """Return the exact drawing-topology score without rebuilding RDKit Mol.
 
-    ``_drawing_mol`` is called once. Candidate coordinates for original atoms
-    are copied into that topology, and eta-centroid dummy atoms are recomputed
-    directly from their recorded ring groups.
+    Reuse a prepared drawing when the caller also checks its metrics.
+    Candidate coordinates use that topology, with eta-centroid positions
+    recomputed from their recorded ring groups.
     """
-    drawn = core._drawing_mol(mol)
+    drawn = core._drawing_mol(mol) if drawing is None else drawing
     n_original = mol.GetNumAtoms()
     bonds = [(b.GetBeginAtomIdx(), b.GetEndAtomIdx()) for b in drawn.GetBonds()]
     pairs = _independent_bond_pairs(bonds)

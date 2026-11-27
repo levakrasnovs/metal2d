@@ -24,34 +24,24 @@ from rdkit.Chem import rdCoordGen, rdDepictor
 
 from . import core as metal2d
 
-from .core import METALS       # one definition of what counts as a metal
+from .core import find_metal as _find_metal
 
 
 # --------------------------------------------------------------------------- #
 #  geometry helpers
 # --------------------------------------------------------------------------- #
-def _find_metal(mol):
-    for a in mol.GetAtoms():
-        if a.GetAtomicNum() in METALS:
-            return a.GetIdx()
-    return None
-
-
 def _xy(mol):
     c = mol.GetConformer()
     return np.array([[c.GetAtomPosition(i).x, c.GetAtomPosition(i).y]
                      for i in range(mol.GetNumAtoms())])
 
 
-def _seg_seg_distance(p, q, a, b):
-    """Smallest distance between segments pq and ab (endpoint approximation,
-    exact whenever the segments do not cross, which is the case we care about)."""
-    best = np.inf
-    for X, A, B in ((p, a, b), (q, a, b), (a, p, q), (b, p, q)):
-        D = B - A
-        t = np.clip(np.dot(X - A, D) / max(np.dot(D, D), 1e-12), 0.0, 1.0)
-        best = min(best, float(np.linalg.norm(X - (A + t * D))))
-    return best
+def _point_segment_distances(points, start, end):
+    direction = end - start
+    offset = points - start
+    length_squared = np.maximum(np.sum(direction ** 2, axis=-1), 1e-12)
+    fraction = np.clip(np.sum(offset * direction, axis=-1) / length_squared, 0, 1)
+    return np.linalg.norm(offset - fraction[..., None] * direction, axis=-1)
 
 
 # --------------------------------------------------------------------------- #
@@ -78,7 +68,7 @@ def _haptic_pairs(mol):
     return forgive
 
 
-def score(mol, close_frac=0.35, tight_frac=0.30):
+def score(mol, close_frac=0.35, tight_frac=0.30, *, metal_idx=None):
     """Metrics for a single molecule that already carries a 2D conformer.
 
     crossings   bond pairs that intersect. The single most telling number:
@@ -129,18 +119,25 @@ def score(mol, close_frac=0.35, tight_frac=0.30):
             t = (qp[:, 0] * s[:, 1] - qp[:, 1] * s[:, 0]) / rxs
             u = (qp[:, 0] * r[1] - qp[:, 1] * r[0]) / rxs
         hit = np.isfinite(t) & (t > 1e-6) & (t < 1 - 1e-6) & (u > 1e-6) & (u < 1 - 1e-6)
-        for j in idx[hit]:
-            if (i, int(j)) not in forgive:
-                crossings += 1
-        for j in idx[~hit]:
-            if (i, int(j)) in forgive:
-                continue
-            if _seg_seg_distance(A[i], B[i], A[j], B[j]) < tight_frac * bl:
-                tight += 1
+        if forgive:
+            included = np.array([(i, int(j)) not in forgive for j in idx])
+            crossings += int(np.count_nonzero(hit & included))
+            near = idx[~hit & included]
+        else:
+            crossings += int(np.count_nonzero(hit))
+            near = idx[~hit]
+        if len(near):
+            distances = np.minimum.reduce([
+                _point_segment_distances(A[i], A[near], B[near]),
+                _point_segment_distances(B[i], A[near], B[near]),
+                _point_segment_distances(A[near], A[i], B[i]),
+                _point_segment_distances(B[near], A[i], B[i]),
+            ])
+            tight += int(np.count_nonzero(distances < tight_frac * bl))
     out["crossings"], out["tight"] = crossings, tight
 
     # --- metal specific ----------------------------------------------------- #
-    mi = _find_metal(mol)
+    mi = _find_metal(mol) if metal_idx is None else metal_idx
     if mi is not None:
         don = set(b.GetOtherAtomIdx(mi) for b in mol.GetAtomWithIdx(mi).GetBonds())
         # eta-bonded ring carbons legitimately sit close to the metal

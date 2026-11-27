@@ -5,6 +5,13 @@ All notable changes to `metal2d` are documented here. The project follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-27
+
+- Added depiction support for germanium as the sole coordination centre.
+- Improved ligand symmetry, terminal bond lengths and aromatic ring geometry
+  while checking for crossings, overlaps and crowding.
+- Preserved donor hydrogen counts and made metal-bound methyl labels explicit.
+
 ## [0.3.1] - 2026-08-23
 
 ### Added
@@ -87,7 +94,8 @@ All notable changes to `metal2d` are documented here. The project follows
 
 - First packaged release.
 
-[Unreleased]: https://github.com/levakrasnovs/metal2d/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/levakrasnovs/metal2d/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/levakrasnovs/metal2d/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/levakrasnovs/metal2d/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/levakrasnovs/metal2d/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/levakrasnovs/metal2d/compare/v0.1.0...v0.2.0

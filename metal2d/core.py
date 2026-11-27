@@ -49,11 +49,17 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- #
 #  helpers
 # --------------------------------------------------------------------------- #
+def _metal_centres(mol, include_germanium=True):
+    """Use Ge as a centre when one Ge atom is the only candidate."""
+    metals = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() in METALS]
+    if metals or not include_germanium:
+        return metals
+    germanium = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() == 32]
+    return germanium if len(germanium) == 1 else []
+
+
 def find_metal(mol):
-    for a in mol.GetAtoms():
-        if a.GetAtomicNum() in METALS:
-            return a.GetIdx()
-    return None
+    return next(iter(_metal_centres(mol)), None)
 
 
 def _kabsch2d(P, Q):
@@ -103,6 +109,21 @@ def _ligand_geometry_defects(mol, xy):
             crossings += (1e-6 < t < 1 - 1e-6 and
                           1e-6 < u < 1 - 1e-6)
     return 10 * overlaps + crossings
+
+
+def _aryl_hexagon_angle_error(mol, rings):
+    """Largest deviation from a 120-degree corner in aromatic hexagons."""
+    xy = mol.GetConformer().GetPositions()[:, :2]
+    error = 0.0
+    for ring in rings:
+        points = xy[list(ring)]
+        incoming = np.roll(points, 1, axis=0) - points
+        outgoing = np.roll(points, -1, axis=0) - points
+        cross = incoming[:, 0] * outgoing[:, 1] - incoming[:, 1] * outgoing[:, 0]
+        dot = np.sum(incoming * outgoing, axis=1)
+        angles = np.degrees(np.arctan2(np.abs(cross), dot))
+        error = max(error, float(np.max(np.abs(angles - 120.0))))
+    return error
 
 
 def _articulation_star_layout(mol, xy, donors=()):
@@ -308,29 +329,93 @@ def _has_haptic_coordination(mol):
     return False
 
 
-def _equalize_atomic_ligand_radii(mol, metal_idx, ligand_maps):
-    """Equalize M--L lengths when every coordinated ligand is one atom.
-
-    The collision relaxer may push ligands radially, which is useful for real
-    ligand bodies but order-dependent for bare Cl-, NH3, CO-like one-atom
-    fragments.  In an entirely atomic coordination sphere no internal geometry
-    can be damaged, so restore a common median radius after relaxation.
-    """
-    if not ligand_maps or any(len(amap) != 1 for amap in ligand_maps):
+def _equalize_terminal_ligand_radii(mol, metal_idx, ligand_maps, ml, depth):
+    """Bring independent one-donor ligands onto a common drawing radius."""
+    donors = {a.GetIdx() for a in mol.GetAtomWithIdx(metal_idx).GetNeighbors()}
+    terminal = []
+    for amap in ligand_maps:
+        bound = donors.intersection(amap)
+        if len(bound) == 1:
+            terminal.append((amap, bound.pop()))
+    if len(terminal) < 2:
         return mol
     conf = mol.GetConformer()
-    xy = np.array([[conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y]
-                   for i in range(mol.GetNumAtoms())], dtype=float)
-    atoms = np.asarray([amap[0] for amap in ligand_maps], dtype=int)
-    origin = xy[metal_idx].copy()
-    vectors = xy[atoms] - origin
-    radii = np.linalg.norm(vectors, axis=1)
-    if np.any(radii < 1e-8):
+    xy = conf.GetPositions()[:, :2]
+    origin = xy[metal_idx]
+    if all(len(amap) == 1 for amap in ligand_maps):
+        atoms = [donor for _, donor in terminal]
+        vectors = xy[atoms] - origin
+        radii = np.linalg.norm(vectors, axis=1)
+        if np.all(radii > 1e-8):
+            for i, point in zip(atoms, origin + vectors *
+                                (np.median(radii) / radii)[:, None]):
+                conf.SetAtomPosition(i, Point3D(*point, 0.0))
         return mol
-    radius = float(np.median(radii))
-    xy[atoms] = origin + vectors * (radius / radii)[:, None]
-    for i, (x, y) in enumerate(xy):
-        conf.SetAtomPosition(i, Point3D(float(x), float(y), 0.0))
+
+    # Cluster layouts rank their own candidates after the recursive fit.
+    if depth or any(a.GetIdx() != metal_idx and a.GetAtomicNum() in METALS
+                    for a in mol.GetAtoms()):
+        return mol
+
+    atomic = [entry for entry in terminal if len(entry[0]) == 1]
+    groups = [terminal]
+    if 0 < len(atomic) < len(terminal):
+        groups.append(atomic)
+    return _shorten_terminal_groups(mol, metal_idx, groups, ml)
+
+
+def _shorten_terminal_groups(mol, metal_idx, groups, ml):
+    from . import cluster as _cl
+    from .metrics import score
+
+    conf = mol.GetConformer()
+    xy = conf.GetPositions()[:, :2]
+    origin = xy[metal_idx]
+    drawing = _drawing_mol(mol)
+    coordinate_score = _cl._coordinate_scorer(mol, drawing=drawing)
+    baseline = (coordinate_score(xy, strain=False), coordinate_score(xy))
+    drawing_conf = drawing.GetConformer()
+    clearance = ("crossings", "overlaps", "tight", "on_metal")
+    baseline_clearance = None
+    for group in groups:
+        vectors = xy[[donor for _, donor in group]] - origin
+        radii = np.linalg.norm(vectors, axis=1)
+        shortest = float(radii.min())
+        if shortest < ml or np.allclose(radii, ml):
+            continue
+        moved = [i for amap, _ in group for i in amap]
+        for radius in np.linspace(ml, shortest, 9):
+            candidate = xy.copy()
+            for (amap, _), vector, old_radius in zip(group, vectors, radii):
+                candidate[amap] += vector * (radius / old_radius - 1.0)
+            if (coordinate_score(candidate, strain=False) <= baseline[0] and
+                    coordinate_score(candidate) <= baseline[1] + 1e-8):
+                if baseline_clearance is None:
+                    baseline_clearance = score(drawing, metal_idx=metal_idx)
+                for i in moved:
+                    drawing_conf.SetAtomPosition(i, Point3D(*candidate[i], 0.0))
+                quality = score(drawing, metal_idx=metal_idx)
+                if all(quality[key] <= baseline_clearance[key] for key in clearance):
+                    for i in moved:
+                        conf.SetAtomPosition(i, Point3D(*candidate[i], 0.0))
+                    return mol
+        # The next group may move a different subset of atoms.
+        for i in moved:
+            drawing_conf.SetAtomPosition(i, Point3D(*xy[i], 0.0))
+    return mol
+
+
+def _shorten_cluster_terminals(mol, ml):
+    """Shorten outward-pushed atomic ligands after choosing a cluster layout."""
+    xy = mol.GetConformer().GetPositions()[:, :2]
+    for mi in _metal_centres(mol):
+        terminal = [([a.GetIdx()], a.GetIdx())
+                    for a in mol.GetAtomWithIdx(mi).GetNeighbors()
+                    if a.GetDegree() == 1 and a.GetAtomicNum() not in METALS
+                    and a.GetAtomicNum() != 1
+                    and np.linalg.norm(xy[a.GetIdx()] - xy[mi]) > 1.05 * ml]
+        if terminal:
+            _shorten_terminal_groups(mol, mi, [terminal], ml)
     return mol
 
 
@@ -936,14 +1021,13 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
                                     mol, ml=ml, relax=relax, pad=pad,
                                     _depth=_depth, cluster=False, strict=strict)
                                 candidates.append(recursive)
-                            return min(
-                                candidates,
-                                key=lambda c: (
-                                    _cl._tangle(_drawing_mol(c), strain=False),
-                                    _cl._tangle(_drawing_mol(c), strain=True)))
+                            out = min(candidates, key=lambda c: (
+                                _cl._tangle(_drawing_mol(c), strain=False),
+                                _cl._tangle(_drawing_mol(c), strain=True)))
+                            return _shorten_cluster_terminals(out, ml)
                         except Exception:
                             pass
-                    return out
+                    return _shorten_cluster_terminals(out, ml)
             else:
                 # Metals with no M-M bond but sharing bridging donor atoms
                 # (halide-bridged dimers and the like) are clusters in every way
@@ -1020,12 +1104,11 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
                         cands.append(ordinary)
                     except Exception:
                         pass
-                    return min(
-                        cands,
-                        key=lambda c: (
-                            _cl.haptic_centroid_penalty(c),
-                            _cl._tangle(c, strain=False),
-                            _cl._tangle(c, strain=True)))
+                    out = min(cands, key=lambda c: (
+                        _cl.haptic_centroid_penalty(c),
+                        _cl._tangle(c, strain=False),
+                        _cl._tangle(c, strain=True)))
+                    return _shorten_cluster_terminals(out, ml)
         except ImportError:
             pass
         except Exception:
@@ -1042,8 +1125,7 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
     # centre at the outermost level and retain the least tangled depiction.
     # Renumbering changes only the traversal order; coordinates are mapped back
     # immediately, so callers still receive the original atom ordering.
-    metals = [a.GetIdx() for a in mol.GetAtoms()
-              if a.GetAtomicNum() in METALS]
+    metals = _metal_centres(mol)
     if _choose_root and _depth == 0 and len(metals) > 1:
         candidates = []
         for root in metals:
@@ -1060,11 +1142,17 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
         if candidates:
             try:
                 from . import cluster as _cl
-                return min(candidates, key=_cl._tangle)
+                out = min(candidates, key=_cl._tangle)
             except (ImportError, AttributeError):
                 return candidates[0]
+            if cluster:
+                out = _shorten_cluster_terminals(out, ml)
+                if len(metals) == 2 and mol.GetBondBetweenAtoms(*metals) is None:
+                    out = _cl.symmetrize_equivalent_metal_halves(
+                        out, metals, equalize_bridge=True)
+            return out
 
-    mi = find_metal(mol)
+    mi = next(iter(metals), None)
 
     def _fallback():
         m = Chem.Mol(mol)
@@ -1100,7 +1188,7 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
         # A ligand fragment may itself contain a metal centre (bridged
         # polynuclear complex). Plain CoordGen would tie that centre into a
         # knot, so lay the sub-complex out with the same algorithm instead.
-        if _depth < 4 and find_metal(piece) is not None:
+        if _depth < 4 and _metal_centres(piece, include_germanium=False):
             try:
                 sub = depict(piece, ml=ml, relax=relax, pad=pad,
                              _depth=_depth + 1, strict=strict)
@@ -1375,6 +1463,9 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
     placed = [(f[0], f[1], f[4], f[7]) for f in fitted]
     if any(not np.isfinite(xy).all() for _, xy, _d, _r in placed):
         return _fallback()
+    symmetric_pair = (relax and _depth == 0 and len(metals) == 1
+                      and len(ligands) == 2 and len(ligand_templates) == 1)
+    unrelaxed = placed.copy() if symmetric_pair else None
     if relax:
         _relax(placed, ml)
 
@@ -1402,6 +1493,12 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
         conf.SetAtomPosition(i, Point3D(float(x), float(y), 0.0))
     conf.Set3D(False)
     mol.AddConformer(conf)
+
+    if unrelaxed is not None:
+        symmetric = _symmetric_unrelaxed_layout(mol, mi, ligands, unrelaxed, placed)
+        if symmetric is not mol:
+            mol = symmetric
+            coords = mol.GetConformer().GetPositions()[:, :2]
 
     pre_sector = Chem.Mol(mol)
 
@@ -1463,7 +1560,42 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
             # Compare the whole-molecule candidate with the unpolished layout,
             # not with the independent sector candidate above.  Otherwise one
             # fallback can accidentally mask a much better one.
-            current_q = _cl._tangle(_drawing_mol(mol), strain=False)
+            current_drawing = _drawing_mol(mol)
+            current_q = _cl._tangle(current_drawing, strain=False)
+            # Classic RDKit can keep compact chelate rings closed without
+            # the long coordination bonds introduced by a fragment fit.
+            min_ring_size = 5 if len(ligands) == 2 else 6
+            if (len(metals) == 1 and len(donors) == 4 and len(ligands) in (2, 3)
+                    and all(sum(d in amap for d in donors) <= 2 for _, amap in ligands)
+                    and sum(mi in ring and min_ring_size <= len(ring) <= 6
+                            for ring in Chem.GetSymmSSSR(current_drawing))
+                    >= len(donors) - len(ligands)):
+                current_strain = _cl._tangle(current_drawing)
+                if current_strain >= current_q + 2.0:
+                    classic = Chem.Mol(mol)
+                    rdDepictor.Compute2DCoords(classic, forceRDKit=True)
+                    classic_drawing = _drawing_mol(classic)
+                    classic_q = _cl._tangle(classic_drawing, strain=False)
+                    classic_strain = _cl._tangle(classic_drawing)
+                    if classic_q <= current_q and classic_strain <= current_strain - 2.0:
+                        aryl_rings = [
+                            ring for ring in Chem.GetSymmSSSR(classic)
+                            if len(ring) == 6 and all(
+                                classic.GetAtomWithIdx(i).GetIsAromatic() for i in ring)]
+                        if _aryl_hexagon_angle_error(classic, aryl_rings) > 5.0:
+                            alternative = Chem.Mol(mol)
+                            rdCoordGen.AddCoords(alternative)
+                            alternative_drawing = _drawing_mol(alternative)
+                            if (_aryl_hexagon_angle_error(alternative, aryl_rings) <= 5.0
+                                    and _cl._tangle(alternative_drawing) <= classic_strain + 1e-8):
+                                from .metrics import score
+
+                                reference = score(classic_drawing)
+                                quality = score(alternative_drawing)
+                                clearance = ("crossings", "overlaps", "tight", "on_metal")
+                                if all(quality[k] <= reference[k] for k in clearance):
+                                    return alternative
+                        return classic
             if current_q >= 4.0:
                 plain = Chem.Mol(mol)
                 plain.RemoveAllConformers()
@@ -1662,9 +1794,14 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
 
             old_near = _near_metal(mol)
             if old_near:
-                plain = Chem.Mol(mol)
-                plain.RemoveAllConformers()
-                rdCoordGen.AddCoords(plain)
+                if any(fit[8] for fit in fitted):
+                    # Preserve eta-ligand geometry while moving branches
+                    # out of the metal label's way.
+                    plain = _cl.polish_organic_branches(mol)
+                else:
+                    plain = Chem.Mol(mol)
+                    plain.RemoveAllConformers()
+                    rdCoordGen.AddCoords(plain)
                 new_near = _near_metal(plain)
                 old_q = _cl._tangle(_drawing_mol(mol), strain=False)
                 new_q = _cl._tangle(_drawing_mol(plain), strain=False)
@@ -1672,7 +1809,8 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
                 new_s = _cl._tangle(_drawing_mol(plain), strain=True)
                 if (new_near < old_near and new_q <= old_q and
                         new_s <= max(old_s * 1.15, old_s + 1.0)):
-                    return plain
+                    return _equalize_terminal_ligand_radii(
+                        plain, mi, [amap for _, amap in ligands], ml, _depth)
         except Exception:
             pass
 
@@ -1929,14 +2067,54 @@ def depict(mol, ml=ML, relax=True, pad=6.0, _depth=0, cluster=True,
                     coords = final_xy
         except Exception:
             pass
-    result = _equalize_atomic_ligand_radii(
-        mol, mi, [amap for _piece, amap in ligands])
+    result = _equalize_terminal_ligand_radii(
+        mol, mi, [amap for _piece, amap in ligands], ml, _depth)
+    if mol.GetAtomWithIdx(mi).GetAtomicNum() == 32:
+        from .metrics import score
+        quality = score(_drawing_mol(result))
+        if quality["crossings"] or quality["overlaps"] or quality["tight"]:
+            plain = _fallback()
+            fallback_quality = score(_drawing_mol(plain))
+            keys = ("crossings", "overlaps", "on_metal", "tight")
+            if tuple(fallback_quality[k] for k in keys) < tuple(quality[k] for k in keys):
+                return plain
     if linear_scaffold_used:
         conf = result.GetConformer()
         for i in range(result.GetNumAtoms()):
             p = conf.GetAtomPosition(i)
             conf.SetAtomPosition(i, Point3D(-p.x, -p.y, p.z))
     return result
+
+
+def _symmetric_unrelaxed_layout(mol, metal, ligands, initial, placed):
+    """Keep an equivalent ligand pair related by a half-turn about the metal."""
+    if all(np.allclose(old[1], new[1]) for old, new in zip(initial, placed)):
+        return mol
+    (left, left_map), (right, right_map) = ligands
+    if left.GetNumAtoms() != right.GetNumAtoms():
+        return mol
+    left_xy, right_xy = (item[1] for item in initial)
+    matches = right.GetSubstructMatches(left, uniquify=False,
+                                        useChirality=True, maxMatches=32)
+    donors = {atom.GetIdx() for atom in mol.GetAtomWithIdx(metal).GetNeighbors()}
+    left_donors = [i for i, a in enumerate(left_map) if a in donors]
+    right_donors = donors.intersection(right_map)
+    if not any({right_map[match[i]] for i in left_donors} == right_donors
+               and np.allclose(left_xy, -right_xy[list(match)], atol=0.01)
+               for match in matches):
+        return mol
+
+    from .metrics import score
+
+    candidate = Chem.Mol(mol)
+    conf = candidate.GetConformer()
+    for atom_map, xy, _, _ in initial:
+        for i, point in zip(atom_map, xy):
+            conf.SetAtomPosition(i, Point3D(*point, 0.0))
+    before, after = (score(_drawing_mol(layout)) for layout in (mol, candidate))
+    metrics = ("crossings", "overlaps", "tight", "on_metal", "flipped", "stretch")
+    return (candidate if all(after[key] <= before[key] + 1e-8 for key in metrics)
+            else mol)
 
 
 def _occupancy(xy, donors_local):
@@ -1997,7 +2175,7 @@ def _relax(placed, ml=ML, sweeps=4, span=30.0, step=3.0, push=0.6):
 def _drawing_mol(mol):
     """Copy prepared for drawing: plain lines to the metal instead of dative
     arrows, and one single bond to a ring centroid for each eta-bonded group."""
-    metals = [a.GetIdx() for a in mol.GetAtoms() if a.GetAtomicNum() in METALS]
+    metals = _metal_centres(mol)
     if not metals:
         return Chem.Mol(mol)
     calix_aromatic_six = sum(
@@ -2084,10 +2262,17 @@ def _drawing_mol(mol):
       for b in rw.GetAtomWithIdx(mi).GetBonds():
           if b.GetBondType() in (Chem.BondType.DATIVE, Chem.BondType.DATIVEONE,
                                  Chem.BondType.ZERO):
+              donor = b.GetOtherAtom(rw.GetAtomWithIdx(mi))
+              if (donor.GetAtomicNum() == 6 and donor.GetDegree() == 1
+                      and donor.GetNumExplicitHs() == 3
+                      and donor.GetFormalCharge() == -1):
+                  donor.SetProp("atomLabel", "CH<sub>3</sub><sup>-</sup>")
+              # A drawing line must not change the donor's valence-derived H count.
+              if donor.NeedsUpdatePropertyCache():
+                  donor.UpdatePropertyCache(strict=False)
+              donor.SetNumExplicitHs(donor.GetTotalNumHs())
+              donor.SetNoImplicit(True)
               b.SetBondType(Chem.BondType.SINGLE)
-    # only the metal needs its implicit hydrogens suppressed. Doing this for every
-    # atom also wipes explicit ones, which silently removes the H from [nH], -OH,
-    # secondary amines and so on
       rw.GetAtomWithIdx(mi).SetNoImplicit(True)
 
     # T-REX octahedral perspective is stored on chemically correct donor->metal
@@ -2123,7 +2308,7 @@ def style_options(o):
     o.updateAtomPalette({6: (0.1, 0.1, 0.1), 7: (0.15, 0.15, 0.9),
                          8: (0.9, 0.1, 0.1), 16: (0.8, 0.7, 0.0),
                          17: (0.1, 0.8, 0.1), 0: (0.1, 0.1, 0.1)})
-    for z in METALS:
+    for z in METALS | {32}:
         o.updateAtomPalette({z: METAL_COLOR})
     return o
 

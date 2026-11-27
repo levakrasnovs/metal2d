@@ -865,3 +865,158 @@ def test_sample_data_ships_and_parses():
     assert os.path.exists(path)
     names = [n for n, m in metal2d.read_molecules(path) if m is not None]
     assert len(names) > 250
+
+
+def test_eta_arene_stays_intact_when_clearing_metal_label():
+    mol = drawn("CC(C)[c]12->[Ru+2]3456(<-[Cl-])(<-[Cl-])"
+                "(<-[cH]([cH]->31)[c]->4(C)[cH]->5[cH]->62)"
+                "<-[P](CP(c1ccccc1)c1ccccc1)(c1ccccc1)c1ccccc1")
+    centroid, = [a for a in mol.GetAtoms() if a.HasProp("_hapticAtoms")]
+    ring = {int(i) for i in centroid.GetProp("_hapticAtoms").split(",")}
+    xy = mol.GetConformer().GetPositions()[:, :2]
+    edges = [np.linalg.norm(xy[i] - xy[j])
+             for i in ring for j in ring if i < j
+             and mol.GetBondBetweenAtoms(i, j) is not None]
+    assert len(edges) == 6
+    assert max(edges) < 1.1 * min(edges)
+
+
+@pytest.mark.parametrize(("smiles", "symbols"), [
+    ("[Cl-]->[Pt+2]1(<-[Cl-])<-[NH2][C@@H]2CCCC[C@H]2[NH2]->1", {"Cl"}),
+    ("CCCC(CCC)C(=O)[O-]->[Pt+4](<-[NH3])(<-[NH3])(<-[Cl-])"
+     "(<-[Cl-])<-[O-]C(=O)C(CCC)CCC", {"Cl", "N", "O"}),
+])
+def test_terminal_ligands_share_a_compact_radius(smiles, symbols):
+    mol = drawn(smiles)
+    metal = metal2d.find_metal(mol)
+    xy = mol.GetConformer().GetPositions()[:, :2]
+    donors = [a.GetIdx() for a in mol.GetAtomWithIdx(metal).GetNeighbors()
+              if a.GetSymbol() in symbols]
+    assert len(donors) == 2 * len(symbols)
+    radii = np.linalg.norm(xy[donors] - xy[metal], axis=1)
+    assert np.ptp(radii) < 1e-8
+    result = score(mol)
+    assert radii.max() < 1.5 * result["bond_len"]
+    assert result["clean"]
+
+
+@pytest.mark.parametrize("smiles", [
+    "[NH3]->[Pt+2]1(<-[NH3])<-[O-]C(=O)C2(C(=O)[O-]->1)CCC2",
+    "[NH3]->[Pt+2]1(<-[NH3])<-[O-]C(=O)CC(=O)[O-]->1",
+    "O=C1[O-]->[Pt+2]2(<-[NH2][C@@H]3CCCC[C@H]3[NH2]->2)<-[O-]C1=O",
+])
+def test_compact_chelate_uses_balanced_layout(smiles):
+    mol = Chem.MolFromSmiles(smiles, sanitize=False)
+    mol.UpdatePropertyCache(strict=False)
+    result = score(_drawing_mol(metal2d.depict(mol)))
+    assert result["clean"]
+    assert result["on_metal"] == 0
+    assert result["stretch"] < 1.2
+
+
+def test_germanium_is_used_as_a_coordination_centre():
+    mol = drawn("[O-2]->[Ge+4](<-[Cl-])<-[Cl-]")
+    metal = metal2d.find_metal(mol)
+    assert metal is not None
+    ge = mol.GetAtomWithIdx(metal)
+    assert ge.GetAtomicNum() == 32
+    assert ge.GetDegree() == 3
+    assert all(b.GetBondType() == Chem.BondType.SINGLE for b in ge.GetBonds())
+    assert np.ptp(donor_radii(mol)) < 1e-8
+    assert score(mol)["clean"]
+
+
+def test_shortening_terminal_bonds_preserves_metal_clearance():
+    mol = drawn("COC(=O)CNC(=O)c1cccc([P](c2ccccc2)(c2ccccc2)"
+                "->[Ru+2]23456(<-[Cl-])(<-[cH]7[cH]->2[c]->3(C(C)C)"
+                "[cH]->4[cH]->5[c]->67C)<-[P](c2ccccc2)(c2ccccc2)"
+                "c2cccc(C(=O)NCC(=O)OC)c2)c1")
+    result = score(mol)
+    assert result["clean"]
+    assert result["on_metal"] == 0
+    assert result["tight"] <= 5
+    metal = mol.GetAtomWithIdx(metal2d.find_metal(mol))
+    chloride, = [a for a in metal.GetNeighbors() if a.GetSymbol() == "Cl"]
+    xy = mol.GetConformer().GetPositions()[:, :2]
+    assert np.linalg.norm(xy[metal.GetIdx()] - xy[chloride.GetIdx()]) < 1.6
+
+
+@pytest.mark.parametrize("smiles", [
+    "CCCCC(CC)COc1ccc2-c3cc(-c4ccccc4)cc4-c5cccc[n]5->[Pt+2]"
+    "(<-[c-]2c1)(<-[c-]1n(CC)cc[n+]1CC)<-[n]34",
+    "[Cl-]->[Pt@SP1+2]12<-[N]3=C4C(=[N]->1CC[NH]->2CC3)c1cccc2cccc4c12",
+])
+def test_tridentate_ligand_keeps_its_layout(smiles):
+    mol = Chem.MolFromSmiles(smiles, sanitize=False)
+    mol.UpdatePropertyCache(strict=False)
+    result = score(_drawing_mol(metal2d.depict(mol)))
+    assert result["overlaps"] == 0
+    assert result["tight"] <= 1
+
+
+def test_dinuclear_terminal_ammines_and_chlorides_are_compact():
+    mol = drawn("[NH3]->[Pt@SP1+2](<-[NH3])(<-[Cl-])<-[n]1[n-][n]"
+                "(->[Pt@SP1+2](<-[NH3])(<-[NH3])<-[Cl-])c2ccccc21")
+    xy = mol.GetConformer().GetPositions()[:, :2]
+    bridge_radii = []
+    for pt in (a for a in mol.GetAtoms() if a.GetAtomicNum() == 78):
+        terminals = [a.GetIdx() for a in pt.GetNeighbors() if a.GetDegree() == 1]
+        assert len(terminals) == 3
+        assert np.allclose(np.linalg.norm(xy[terminals] - xy[pt.GetIdx()], axis=1),
+                           1.5)
+        bridge, = [a.GetIdx() for a in pt.GetNeighbors() if a.GetDegree() > 1]
+        bridge_radii.append(np.linalg.norm(xy[bridge] - xy[pt.GetIdx()]))
+        quality = score(mol, metal_idx=pt.GetIdx())
+        assert quality["clean"]
+        assert quality["tight"] == quality["on_metal"] == 0
+    assert len(bridge_radii) == 2
+    assert np.ptp(bridge_radii) < 1e-8
+
+
+def test_methyl_donor_label_retains_hydrogens_and_charge():
+    mol = drawn("[CH3-]->[Pt+2]<-[Cl-]")
+    methyl = next(a for a in mol.GetAtoms() if a.GetAtomicNum() == 6)
+    assert methyl.GetProp("atomLabel") == "CH<sub>3</sub><sup>-</sup>"
+    assert methyl.GetNumExplicitHs() == 3
+    assert methyl.GetFormalCharge() == -1
+
+
+def test_drawing_preserves_hydrogen_count_of_dative_donors():
+    mol = Chem.MolFromSmiles("CC(=[S]->[Pt+2]<-N)N")
+    depicted = metal2d.depict(mol)
+    result = _drawing_mol(depicted)
+    result.UpdatePropertyCache(strict=False)
+    metal = result.GetAtomWithIdx(metal2d.find_metal(result))
+    donors = {atom.GetSymbol(): atom for atom in metal.GetNeighbors()}
+    assert donors["S"].GetTotalNumHs() == 0
+    assert donors["N"].GetTotalNumHs() == 3
+    assert any(b.GetBondType() == Chem.BondType.DOUBLE
+               for b in donors["S"].GetBonds())
+
+
+def test_compact_chelate_preserves_fused_aromatic_hexagons():
+    from metal2d.core import _aryl_hexagon_angle_error
+
+    value = ("Pt{+2} | L=[ SMILES:Cc1ccc2cccc([O-])c2n1,"
+             " SMILES:Cc1ccc2cccc([O-])c2n1 ]"
+             " | MAP:{ (1:12, 2:12), (1:10, 2:10) } | G:sqpl")
+    mol = metal2d.depict_input(value)
+    rings = [ring for ring in Chem.GetSymmSSSR(mol)
+             if len(ring) == 6 and all(
+                 mol.GetAtomWithIdx(i).GetIsAromatic() for i in ring)]
+    assert len(rings) == 4
+    assert _aryl_hexagon_angle_error(mol, rings) < 1.0
+    quality = score(_drawing_mol(mol))
+    assert quality["clean"]
+    assert quality["tight"] == quality["on_metal"] == 0
+
+
+def test_equivalent_terpyridine_ligands_retain_symmetry_when_clear():
+    mol = drawn("c1cc[n]2->[Ru+2]345(<-[n]6ccccc6-c6cccc(-c2c1)[n]->36)"
+                "<-[n]1ccccc1-c1cccc(-c2cccc[n]->42)[n]->51")
+    radii = donor_radii(mol)
+    assert len(radii) == 6
+    assert np.ptp(radii) < 1e-6
+    result = score(mol)
+    assert result["clean"]
+    assert result["tight"] == result["on_metal"] == 0
